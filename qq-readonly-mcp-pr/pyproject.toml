@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "qq-readonly-mcp"
+version = "0.1.0"
+description = "Zero-copy, strictly read-only Windows QQNT 9.9.x local database reader, JSON/TXT exporter, and stdio MCP server."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = [
+    "apsw>=3.45.0",
+    "pycryptodome>=3.20.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+qq-readonly-mcp = "server.mcp_server:main"
+qq-readonly-cli = "server.cli:main"
+
+[tool.setuptools]
+packages = ["server"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "qq-readonly": {
+      "command": "uvx",
+      "args": [
+        "--from",
+        "git+https://github.com/Neko-Yukari/qq-readonly-mcp",
+        "qq-readonly-mcp"
+      ],
+      "env": {
+        "QQNT_DB_DIR": ""
+      }
+    }
+  }
+}
