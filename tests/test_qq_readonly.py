@@ -200,20 +200,20 @@ def _create_synthetic_qqnt_env(tmp_path: Path) -> tuple[Path, Path]:
         (101, 2, 0, "u_peer_synth_2", "u_peer_synth_2", 1, 2000002, 2000002, ts_dm, _day_bucket(ts_dm), 101, b"AliceRemark", b"", b_dm),
     )
 
-    # Historical 2024 messages in active group 9000001 (former member 3000003 + Alice)
+    # Historical 2024 messages in active group 9000001 (former member 3000003 + Alice; 40090=group card snapshot, 40093=nick snapshot)
     mc.execute(
         "INSERT INTO group_msg_table VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (195, 2, 0, "u_former_3", "9000001", 9000001, 0, 3000003, ts_old_1, _day_bucket(ts_old_1), 1, b"FormerNick", b"OldDragonCard", _make_40800_text_mention_reply("former secret 2024")),
+        (195, 2, 0, "u_former_3", "9000001", 9000001, 0, 3000003, ts_old_1, _day_bucket(ts_old_1), 1, b"OldDragonCard", b"FormerNick", _make_40800_text_mention_reply("former secret 2024")),
     )
     mc.execute(
         "INSERT INTO group_msg_table VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (196, 2, 0, "u_peer_synth_2", "9000001", 9000001, 0, 2000002, ts_old_2, _day_bucket(ts_old_2), 2, b"AliceNick", b"AliceGroupCard", _make_40800_text_mention_reply("anchor context after")),
+        (196, 2, 0, "u_peer_synth_2", "9000001", 9000001, 0, 2000002, ts_old_2, _day_bucket(ts_old_2), 2, b"AliceOldCard2024", b"AliceNick", _make_40800_text_mention_reply("anchor context after")),
     )
 
     # Historical 2024 message in LEFT group 9000002
     mc.execute(
         "INSERT INTO group_msg_table VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (301, 2, 0, "u_former_3", "9000002", 9000002, 0, 3000003, ts_left, _day_bucket(ts_left), 1, b"FormerNick", b"", _make_40800_text_mention_reply("archive left group msg")),
+        (301, 2, 0, "u_former_3", "9000002", 9000002, 0, 3000003, ts_left, _day_bucket(ts_left), 1, b"", b"FormerNick", _make_40800_text_mention_reply("archive left group msg")),
     )
 
     # Newer messages in 9000001 (ensuring limit=2 on 2024-05-01 proves idx40027_40058 jump)
@@ -232,8 +232,8 @@ def _create_synthetic_qqnt_env(tmp_path: Path) -> tuple[Path, Path]:
                 ts_grp - 60 + idx_n,
                 _day_bucket(ts_grp),
                 10 + idx_n,
-                b"AliceNick",
                 b"AliceGroupCard",
+                b"AliceNick",
                 _make_40800_text_mention_reply(f"recent noise {idx_n}"),
             ),
         )
@@ -247,7 +247,7 @@ def _create_synthetic_qqnt_env(tmp_path: Path) -> tuple[Path, Path]:
     )
     mc.execute(
         "INSERT INTO group_msg_table VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (201, 2, 0, "u_peer_synth_2", "9000001", 9000001, 0, 2000002, ts_grp, _day_bucket(ts_grp), 20, b"AliceNick", b"AliceGroupCard", b_grp),
+        (201, 2, 0, "u_peer_synth_2", "9000001", 9000001, 0, 2000002, ts_grp, _day_bucket(ts_grp), 20, b"AliceGroupCard", b"AliceNick", b_grp),
     )
     mc.commit()
     mc.close()

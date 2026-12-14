@@ -357,3 +357,232 @@ def test_media_query_and_per_db_wal_cache_invalidation(tmp_path: Path) -> None:
                 srv._store.close()
     finally:
         store.close()
+
+
+def test_proto_40800_xml_longmsg_ark_json_nudge_and_redpacket() -> None:
+    # 1. ctype=16 XML LongMsg merged-forward (real QQNT 9.9.x 48602 layout)
+    xml_48602 = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<msg serviceID="35" templateID="1" action="viewMultiMsg" brief="[聊天记录]">'
+        '<item layout="1"><title>群聊的聊天记录</title><title>Alice: hello</title><summary>查看2条转发消息</summary></item>'
+        "</msg>"
+    )
+    b_xml_fwd = _pb_bytes(40800, _pb_varint(45002, 16) + _pb_bytes(48602, xml_48602.encode("utf-8")))
+    dec_xml = decode_40800(b_xml_fwd)
+    assert dec_xml["text"] == "[合并转发: 群聊的聊天记录 | Alice: hello | 查看2条转发消息]"
+
+    # 2. ctype=10 Ark JSON share card vs Ark JSON multimsg
+    ark_card = json.dumps(
+        {
+            "app": "com.tencent.miniapp.lua",
+            "prompt": "[分享]空间说说",
+            "meta": {"miniapp": {"title": "今日动态", "desc": "出去玩拍的照片", "jumpUrl": "https://example.com"}},
+        },
+        ensure_ascii=False,
+    )
+    b_ark = _pb_bytes(40800, _pb_varint(45002, 10) + _pb_bytes(47901, ark_card.encode("utf-8")))
+    dec_ark = decode_40800(b_ark)
+    assert dec_ark["text"] == "[卡片: [分享]空间说说 | 今日动态 | 出去玩拍的照片]"
+
+    ark_multi = json.dumps(
+        {
+            "app": "com.tencent.multimsg",
+            "prompt": "[聊天记录]",
+            "meta": {"detail": {"news": [{"text": "Bob: hi"}], "summary": "查看1条转发消息"}},
+        },
+        ensure_ascii=False,
+    )
+    dec_multi = decode_40800(_pb_bytes(40800, _pb_varint(45002, 10) + _pb_bytes(47901, ark_multi.encode("utf-8"))))
+    assert dec_multi["text"] == "[合并转发: 查看1条转发消息 | Bob: hi]"
+
+    # 3. ctype=8 grey-tip nudge (must not be mislabeled as [通话]) vs ctype=21 voice call
+    nudge_json = json.dumps(
+        {
+            "align": "center",
+            "items": [
+                {"type": "qq", "uid": "u_alice", "nm": ""},
+                {"type": "nor", "txt": "戳了戳"},
+                {"type": "qq", "uid": "u_bob", "nm": ""},
+                {"type": "nor", "txt": "的尾巴"},
+            ],
+        },
+        ensure_ascii=False,
+    )
+    dec_nudge = decode_40800(_pb_bytes(40800, _pb_varint(45002, 8) + _pb_bytes(48271, nudge_json.encode("utf-8"))))
+    assert dec_nudge["text"] == "[提示: {{uid:u_alice}} 戳了戳 {{uid:u_bob}} 的尾巴]"
+    assert dec_nudge["grey_tip_uids"] == ["u_alice", "u_bob"]
+
+    dec_call = decode_40800(_pb_bytes(40800, _pb_varint(45002, 21) + _pb_bytes(48153, "语音通话已结束".encode("utf-8"))))
+    assert dec_call["text"] == "语音通话已结束"
+
+    # 4. ctype=9 QQ red packet nested protobuf
+    rp_inner = _pb_bytes(3, "恭喜发财".encode("utf-8")) + _pb_bytes(9, "[QQ红包]恭喜发财".encode("utf-8"))
+    dec_rp = decode_40800(_pb_bytes(40800, _pb_varint(45002, 9) + _pb_bytes(48403, rp_inner)))
+    assert dec_rp["text"] == "[QQ红包]恭喜发财"
+
+
+def test_media_resolver_extensionless_thumbtemp_video_and_live_mtime_refresh(tmp_path: Path) -> None:
+    from media_resolver import resolve_qqnt_file_or_video
+
+    nt_data = tmp_path / "nt_data"
+    ts = int(datetime(2026, 12, 14, 12, 0, 0).timestamp())
+    ym = "2026-12"
+    thumb_tmp = nt_data / "Pic" / ym / "ThumbTemp"
+    thumb_tmp.mkdir(parents=True)
+
+    md5_extless = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    (thumb_tmp / f"{md5_extless}_0").write_bytes(b"raw-webp-bytes")
+    r_th = resolve_qqnt_image(nt_data, {"md5": md5_extless, "file_name": f"{md5_extless}.jpg"}, ts_sec=ts)
+    assert r_th["variant"] == "thumb_0"
+    assert r_th["local_path"].endswith(f"{md5_extless}_0")
+
+    # Simulate QQNT subsequently downloading the full original into Pic/2026-12/Ori (ensure mtime bump)
+    ori_dir = nt_data / "Pic" / ym / "Ori"
+    ori_dir.mkdir(parents=True)
+    ori_file = ori_dir / f"{md5_extless}.jpg"
+    ori_file.write_bytes(b"full-ori-bytes")
+    st_pic = (nt_data / "Pic" / ym).stat()
+    os.utime(nt_data / "Pic" / ym, ns=(st_pic.st_atime_ns, st_pic.st_mtime_ns + 1_000_000))
+
+    r_ori = resolve_qqnt_image(nt_data, {"md5": md5_extless, "file_name": f"{md5_extless}.jpg"}, ts_sec=ts)
+    assert r_ori["variant"] == "ori"
+    assert r_ori["local_path"] == ori_file.as_posix()
+
+    # Video resolution under nt_data/Video/<YYYY-MM>/{Ori,Thumb}
+    md5_vid = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    vid_ori = nt_data / "Video" / ym / "Ori"
+    vid_th = nt_data / "Video" / ym / "Thumb"
+    vid_ori.mkdir(parents=True)
+    vid_th.mkdir(parents=True)
+    (vid_ori / f"{md5_vid}.mp4").write_bytes(b"mp4")
+    (vid_th / f"{md5_vid}_0.jpg").write_bytes(b"jpg")
+
+    r_vid = resolve_qqnt_file_or_video(
+        nt_data,
+        {"kind": "video", "file_name": f"{md5_vid}.mp4", "md5": md5_vid, "file_size": 4096},
+        ts_sec=ts,
+    )
+    assert r_vid["local_path"].endswith(f"{md5_vid}.mp4")
+    assert r_vid["thumb_path"].endswith(f"{md5_vid}_0.jpg")
+
+
+def test_historical_group_card_snapshot_btree_member_table_and_nudge_uid_hydration(tmp_path: Path) -> None:
+    uin_root = tmp_path / "777888"
+    db_dir = uin_root / "nt_qq" / "nt_db"
+    state_dir = tmp_path / "state"
+    db_dir.mkdir(parents=True)
+    state_dir.mkdir()
+
+    ts_hist = int(datetime(2026, 11, 28, 20, 0, 0).timestamp())
+    nudge_blob = _pb_bytes(
+        40800,
+        _pb_varint(45002, 8)
+        + _pb_bytes(
+            48271,
+            json.dumps(
+                {
+                    "align": "center",
+                    "items": [
+                        {"type": "qq", "uid": "u_alice", "nm": ""},
+                        {"type": "nor", "txt": "戳了戳"},
+                        {"type": "qq", "uid": "u_bob", "nm": ""},
+                    ],
+                }
+            ).encode("utf-8"),
+        ),
+    )
+    txt_blob = _pb_bytes(40800, _pb_varint(45002, 1) + _pb_bytes(45101, "推进剧情".encode("utf-8")))
+
+    plain_msg = tmp_path / "plain_msg_snap.db"
+    _make_plain_sqlite(
+        plain_msg,
+        [
+            'CREATE TABLE recent_contact_v3_table ("40010" INTEGER, "40021" TEXT, "40027" TEXT, "40030" TEXT, "40050" INTEGER)',
+            'CREATE TABLE c2c_msg_table ("40001" INTEGER PRIMARY KEY, "40011" INTEGER, "40013" INTEGER, "40020" TEXT, "40021" TEXT, "40027" INTEGER, "40030" TEXT, "40033" INTEGER, "40050" INTEGER, "40090" BLOB, "40093" BLOB, "40800" BLOB)',
+            'CREATE TABLE group_msg_table ("40001" INTEGER PRIMARY KEY, "40003" INTEGER, "40011" INTEGER, "40013" INTEGER, "40020" TEXT, "40021" TEXT, "40027" INTEGER, "40030" TEXT, "40033" INTEGER, "40050" INTEGER, "40058" INTEGER, "40090" BLOB, "40093" BLOB, "40800" BLOB)',
+            f"INSERT INTO recent_contact_v3_table VALUES (2, '90001', '90001', '0', {ts_hist + 30})",
+        ],
+    )
+    conn = sqlite3.connect(str(plain_msg))
+    # Row 1: 40090 has historical send-time card "Alice HP 120/120" (must NOT be overwritten by today's "Alice HP 0/120")
+    conn.execute(
+        "INSERT INTO group_msg_table VALUES (1, 1, 2, 0, 'u_alice', '90001', 90001, '0', 10001, ?, ?, ?, ?, ?)",
+        (ts_hist, ts_hist, "Alice HP 120/120".encode("utf-8"), b"AliceNick", txt_blob),
+    )
+    # Row 2: 40090 empty, 40093 has send-time nickname "BobSendNick"
+    conn.execute(
+        "INSERT INTO group_msg_table VALUES (2, 2, 2, 0, 'u_bob', '90001', 90001, '0', 10002, ?, ?, ?, ?, ?)",
+        (ts_hist + 10, ts_hist + 10, b"", "BobSendNick".encode("utf-8"), nudge_blob),
+    )
+    # Row 3: roaming message with both 40090 and 40093 empty -> falls back to current static card in group_member3
+    conn.execute(
+        "INSERT INTO group_msg_table VALUES (3, 3, 2, 0, 'u_alice', '90001', 90001, '0', 10001, ?, ?, ?, ?, ?)",
+        (ts_hist + 20, ts_hist + 20, b"", b"", txt_blob),
+    )
+    conn.commit()
+    conn.close()
+
+    plain_prof = tmp_path / "plain_prof_snap.db"
+    _make_plain_sqlite(
+        plain_prof,
+        [
+            'CREATE TABLE profile_info_v6 ("1000" TEXT, "1002" INTEGER, "20002" BLOB, "20009" BLOB)',
+            "INSERT INTO profile_info_v6 VALUES ('u_alice', 10001, X'416c696365', X'')",
+            "INSERT INTO profile_info_v6 VALUES ('u_bob', 10002, X'426f62', X'')",
+        ],
+    )
+
+    # Create real indexed B-tree `group_member3` table (no `group_member3_fts` needed when B-tree table exists)
+    plain_grp = tmp_path / "plain_grp_snap.db"
+    _make_plain_sqlite(
+        plain_grp,
+        [
+            'CREATE TABLE group_list ("60001" INTEGER PRIMARY KEY, "60007" BLOB)',
+            'CREATE TABLE group_member3 ("64003" BLOB, "20002" BLOB, "60001" INTEGER, "1000" TEXT, "1002" INTEGER, PRIMARY KEY ("60001", "1000"))',
+            "INSERT INTO group_list VALUES (90001, X'54525047')",
+        ],
+    )
+    gconn_raw = sqlite3.connect(str(plain_grp))
+    gconn_raw.execute(
+        "INSERT INTO group_member3 VALUES (?, ?, 90001, 'u_alice', 10001)",
+        ("Alice HP 0/120".encode("utf-8"), b"Alice"),
+    )
+    gconn_raw.execute(
+        "INSERT INTO group_member3 VALUES (?, ?, 90001, 'u_bob', 10002)",
+        ("BobCurrentCard".encode("utf-8"), b"Bob"),
+    )
+    gconn_raw.commit()
+    gconn_raw.close()
+
+    keys_meta: dict[str, dict[str, str]] = {}
+    for db_name, src in (("nt_msg.db", plain_msg), ("profile_info.db", plain_prof), ("group_info.db", plain_grp)):
+        ek = hashlib.sha256((db_name + "-snap").encode()).digest()
+        sl = hashlib.md5((db_name + "-snap").encode()).digest()
+        _encrypt_db(src, db_dir / db_name, ek, sl)
+        keys_meta[db_name] = {"enc_key": ek.hex(), "salt": sl.hex()}
+    (state_dir / "keys_777888.json").write_text(json.dumps(keys_meta), encoding="utf-8")
+
+    store = QQReadonlyStore(data_dir=state_dir, db_dir=str(db_dir))
+    try:
+        res = store.get_messages("90001", limit=10)
+        msgs = res["messages"]
+        assert len(msgs) == 3
+
+        # Row 1 preserves send-time 40090 snapshot and exposes today's changed card in sender_current_name
+        assert msgs[0]["sender_name"] == "Alice HP 120/120"
+        assert msgs[0]["sender_current_name"] == "Alice HP 0/120"
+
+        # Row 2 uses 40093 send-time nick and resolves grey-tip UID placeholders to member names
+        assert msgs[1]["sender_name"] == "BobSendNick"
+        assert msgs[1]["sender_current_name"] == "BobCurrentCard"
+        assert msgs[1]["text"] == "[提示: Alice HP 0/120 戳了戳 BobCurrentCard]"
+
+        # Row 3 (empty 40090 & 40093) falls back cleanly to group_member3 current card without redundant sender_current_name
+        assert msgs[2]["sender_name"] == "Alice HP 0/120"
+        assert "sender_current_name" not in msgs[2]
+
+        # get_group_members also uses B-tree group_member3
+        members = store.get_group_members("90001")
+        assert members["member_count"] == 2
+    finally:
+        store.close()

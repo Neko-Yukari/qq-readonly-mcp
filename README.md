@@ -8,7 +8,8 @@ Local-first, **strictly read-only** Windows QQNT (`9.9.x`) runtime data reader, 
   - Reads raw SQLCipher per-DB AES keys from the running `QQ.exe` process via a streaming two-pass `ReadProcessMemory` scan (8 MiB chunks, prioritizing writable heap pages with readable-region fallback so `QQ.exe` memory is not buffered in RAM) and HMAC-SHA1 verification.
 - Protects cached keys under `~/.qq-readonly-mcp/` (`keys_<uin>.json` per account, or legacy `all_keys.json`) using Windows DPAPI (`CryptProtectData`, `CurrentUser` scope) to prevent accidental static file exposure, automatically migrating legacy plaintext key caches on first load.
 - Uses a zero-copy `apsw.VFS` (`QQNTReadonlyVFS`) with per-DB `(db_size, wal_size, wal_mtime_ns)` cache validation, skipping QQNT's 1024-byte custom header and decrypting only requested 4096-byte pages plus live `*-wal` frames in memory — enabling fast indexed queries even on multi-gigabyte `nt_msg.db` files.
-- Resolves QQNT images, stickers, and files via O(1) timestamp-month lookup across `nt_data/Pic` and `nt_data/Emoji` (`Ori -> Thumb_720 -> Thumb_0`) without directory traversal, returning structured `images[].local_path` and `files[].local_path` fields.
+- Resolves QQNT images, stickers, videos, and files via mtime-cached `os.scandir` directory stem indexes across `nt_data/Pic`, `nt_data/Emoji`, and `nt_data/Video` (`Ori -> Thumb_720 -> Thumb_0`, including extensionless `ThumbTemp` cache files) without per-file `stat` storms, returning structured `images[].local_path` and `files[].local_path` fields.
+- Preserves authentic send-time group card (`40090`) and nickname (`40093`) snapshots on historical group messages (exposing `sender_current_name` when a member's current card/remark has changed), and decodes `40800` XML merged-forwards (`ctype=16`), Ark JSON share cards (`ctype=10`), nudge grey-tips (`ctype=8`), and red packets (`ctype=9`).
 - **Strictly read-only**: never writes to QQ databases, never injects into `QQ.exe`, and provides zero message-sending capabilities.
 
 ## Quick Start (`uvx`, zero clone)
@@ -41,7 +42,7 @@ Exposes read-only JSON-RPC 2.0 stdio tools (supporting both `Content-Length` and
 - `qq_get_context` — read surrounding messages before/after a `msg_id`
 - `qq_search_messages` — indexed lookup by person/UIN/group plus recent tail keyword search
 - `qq_query_messages` — multi-dimensional query (`chats × senders × time_ranges`) supporting multiple groups/DMs, former group members, left groups, multiple dates/intervals, and optional media/image filters (`media_only`, `min_image_width`, `only_cached_images`)
-- `qq_get_group_members` — list members and group cards from `group_member3_fts`
+- `qq_get_group_members` — list members and group cards from indexed `group_member3` (with `group_member3_fts` fallback)
 
 ## CLI & Exporter (`server/cli.py`)
 

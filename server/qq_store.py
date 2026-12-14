@@ -21,7 +21,7 @@ try:
         register_qqnt_vfs,
         resolve_keys_cache_path,
     )
-    from .media_resolver import clean_ntos_path, resolve_qqnt_image
+    from .media_resolver import resolve_qqnt_file_or_video, resolve_qqnt_image
     from .proto_40800 import decode_40800
     from .sender_index import SenderIndex
 except ImportError:
@@ -34,7 +34,7 @@ except ImportError:
         register_qqnt_vfs,
         resolve_keys_cache_path,
     )
-    from media_resolver import clean_ntos_path, resolve_qqnt_image  # noqa: E402
+    from media_resolver import resolve_qqnt_file_or_video, resolve_qqnt_image  # noqa: E402
     from proto_40800 import decode_40800  # noqa: E402
     from sender_index import SenderIndex  # noqa: E402
 
@@ -245,13 +245,20 @@ class QQReadonlyStore:
 
         self._vfs_seq = 0
         self._cached_bundle: tuple[Any, Any, Any, Any, dict[str, dict[str, str]]] | None = None
-        self._cached_bundle_sig: tuple[tuple[int, int, int], ...] | None = None
+        self._cached_bundle_sig: tuple[tuple[int, int, int, int], ...] | None = None
         self._cached_profiles: tuple[dict[str, dict[str, str]], dict[str, dict[str, str]]] | None = None
-        self._cached_profile_sig: tuple[int, int, int] | None = None
+        self._cached_profile_sig: tuple[int, int, int, int] | None = None
         self._cached_groups: dict[str, str] | None = None
-        self._cached_group_sig: tuple[int, int, int] | None = None
+        self._cached_group_sig: tuple[int, int, int, int] | None = None
         self._cached_group_cards: dict[str, dict[str, str]] = {}
-        self._cached_group_cards_sig: tuple[int, int, int] | None = None
+        self._cached_group_cards_sig: tuple[int, int, int, int] | None = None
+        self._cached_group_member_tbl: str | None = None
+        self._cached_msg_sig: tuple[int, int, int, int] | None = None
+        self._cached_c2c_map: tuple[dict[str, int], dict[str, int], dict[int, tuple[str, str]]] | None = None
+        self._cached_has_40058: bool | None = None
+        self._verified_keys: dict[str, dict[str, str]] | None = None
+        self._verified_keys_base_sig: tuple[tuple[int, int], ...] | None = None
+        self._media_memo: dict[str, tuple[dict[str, str], set[str]] | None] = {}
 
     def _file_wal_sig(self, db_name: str) -> tuple[int, int, int, int]:
         db_p = self.db_dir / db_name
@@ -298,6 +305,7 @@ class QQReadonlyStore:
     ) -> tuple[Any, Any, Any, Any, dict[str, dict[str, str]]]:
         import apsw
 
+        self._media_memo.clear()
         sig = self._bundle_wal_sig()
         if use_cache and not force_refresh and self._cached_bundle is not None and self._cached_bundle_sig == sig:
             return self._cached_bundle
@@ -315,8 +323,20 @@ class QQReadonlyStore:
             self._cached_group_sig = None
             self._cached_group_cards.clear()
             self._cached_group_cards_sig = None
+            self._cached_group_member_tbl = None
+            self._cached_msg_sig = None
+            self._cached_c2c_map = None
+            self._cached_has_40058 = None
+            self._verified_keys = None
+            self._verified_keys_base_sig = None
 
-        keys = extract_qqnt_keys(self.db_dir, self.keys_path, force_refresh=force_refresh)
+        base_sig = tuple((s[0], s[1]) for s in sig)
+        if not force_refresh and self._verified_keys is not None and self._verified_keys_base_sig == base_sig:
+            keys = self._verified_keys
+        else:
+            keys = extract_qqnt_keys(self.db_dir, self.keys_path, force_refresh=force_refresh)
+            self._verified_keys = keys
+            self._verified_keys_base_sig = base_sig
         kmap: dict[str, bytes] = {}
         for name, info in keys.items():
             kmap[os.path.normcase(os.path.abspath(str(self.db_dir / name)))] = bytes.fromhex(info["enc_key"])
@@ -407,11 +427,23 @@ class QQReadonlyStore:
         self._cached_group_sig = gsig
         return out
 
-    def _load_group_cards(self, gconn: Any, group_code: str = "", uin: str = "") -> dict[str, str]:
+    def _group_member_table(self, gconn: Any) -> str:
+        """Prefer the indexed B-tree content table `group_member3` over unindexed `group_member3_fts`."""
+        if gconn is None:
+            return "group_member3_fts"
         gsig = self._file_wal_sig("group_info.db")
         if self._cached_group_cards_sig != gsig:
             self._cached_group_cards.clear()
             self._cached_group_cards_sig = gsig
+            self._cached_group_member_tbl = None
+        if self._cached_group_member_tbl is None:
+            self._cached_group_member_tbl = (
+                "group_member3" if self._table_exists(gconn, "group_member3") else "group_member3_fts"
+            )
+        return self._cached_group_member_tbl
+
+    def _load_group_cards(self, gconn: Any, group_code: str = "", uin: str = "") -> dict[str, str]:
+        tbl = self._group_member_table(gconn)
         cache_key = f"g:{group_code}" if (group_code and not uin) else (f"u:{uin}" if uin else "")
         if cache_key and cache_key in self._cached_group_cards:
             return self._cached_group_cards[cache_key]
@@ -422,13 +454,13 @@ class QQReadonlyStore:
             if group_code and not uin:
                 rows = gconn.execute(
                     'SELECT "1002", "1000", CAST("64003" AS BLOB), CAST("20002" AS BLOB) '
-                    'FROM group_member3_fts WHERE "60001"=?',
+                    f'FROM [{tbl}] WHERE "60001"=?',
                     (int(group_code) if group_code.isdigit() else group_code,),
                 ).fetchall()
                 if not rows and group_code.isdigit():
                     rows = gconn.execute(
                         'SELECT "1002", "1000", CAST("64003" AS BLOB), CAST("20002" AS BLOB) '
-                        'FROM group_member3_fts WHERE "60001"=?',
+                        f'FROM [{tbl}] WHERE "60001"=?',
                         (str(group_code),),
                     ).fetchall()
                 for muin, muid, card, nick in rows:
@@ -442,13 +474,13 @@ class QQReadonlyStore:
             elif uin:
                 rows = gconn.execute(
                     'SELECT "60001", CAST("64003" AS BLOB), CAST("20002" AS BLOB) '
-                    'FROM group_member3_fts WHERE "1002"=?',
+                    f'FROM [{tbl}] WHERE "1002"=?',
                     (int(uin) if uin.isdigit() else uin,),
                 ).fetchall()
                 if not rows and uin.isdigit():
                     rows = gconn.execute(
                         'SELECT "60001", CAST("64003" AS BLOB), CAST("20002" AS BLOB) '
-                        'FROM group_member3_fts WHERE "1002"=?',
+                        f'FROM [{tbl}] WHERE "1002"=?',
                         (str(uin),),
                     ).fetchall()
                 for gcode, card, nick in rows:
@@ -508,12 +540,13 @@ class QQReadonlyStore:
         suin = _b2s(sqq_raw)
         if suin == "0":
             suin = ""
-        s_uin, s_uid, s_name = self._resolve_person(suid, suin, n90 or n93, by_uid, by_uin)
+        s_uin, s_uid, profile_name = self._resolve_person(suid, suin, n90 or n93, by_uid, by_uin)
         is_self = (
             int(direction or 0) == 1
             or (bool(self_uin) and s_uin == self_uin)
             or (bool(self_uid) and s_uid == self_uid)
         )
+        sender_current_name = ""
 
         if chat_type == "group":
             gcode = _b2s(cuid_raw) or _b2s(puid_raw) or _b2s(pqq_raw)
@@ -523,10 +556,15 @@ class QQReadonlyStore:
             chat_name = group_map.get(gcode, gcode)
             peer_uin = ""
             peer_uid = ""
-            if group_cards:
-                card_name = group_cards.get(s_uin) or group_cards.get(s_uid) or ""
-                if card_name:
-                    s_name = card_name
+            # Preserve authentic send-time group card (`40090`) / nick (`40093`) snapshots before static table fallback
+            snap_card = _b2s(n90)
+            snap_nick = _b2s(n93)
+            current_card = (group_cards.get(s_uin) or group_cards.get(s_uid) or "") if group_cards else ""
+            s_name = snap_card or snap_nick or current_card or profile_name
+            prof_rec = (by_uin.get(s_uin) if s_uin else None) or (by_uid.get(s_uid) if s_uid else None)
+            current_known = current_card or (prof_rec["name"] if prof_rec else "")
+            if current_known and s_name and current_known != s_name:
+                sender_current_name = current_known
         else:
             puid = _b2s(puid_raw)
             puin = _b2s(pqq_raw)
@@ -538,8 +576,21 @@ class QQReadonlyStore:
             chat_id = peer_uin or peer_uid
             if not chat_id:
                 return None
+            s_name = profile_name
 
         decoded = decode_40800(blob)
+        msg_text = decoded["text"]
+        if decoded.get("grey_tip_uids"):
+            for gt_tok in decoded["grey_tip_uids"]:
+                gt_uid = gt_tok if gt_tok.startswith("u_") else ""
+                gt_uin = gt_tok if gt_tok.isdigit() else ""
+                res_uin, res_uid, gt_label = self._resolve_person(gt_uid, gt_uin, None, by_uid, by_uin)
+                if chat_type == "group" and group_cards:
+                    gt_card = group_cards.get(res_uin) or group_cards.get(res_uid) or ""
+                    if gt_card:
+                        gt_label = gt_card
+                msg_text = msg_text.replace(f"{{{{uid:{gt_tok}}}}}", gt_label or gt_tok)
+
         resolved_images: list[dict[str, Any]] = []
         for raw_img in decoded.get("images") or []:
             r_img = resolve_qqnt_image(
@@ -547,24 +598,21 @@ class QQReadonlyStore:
                 raw_img,
                 ts_sec=ts_i,
                 recent_pic_months=self._recent_pic_months,
+                memo=self._media_memo,
             )
             r_img["index"] = raw_img.get("index", len(resolved_images) + 1)
             resolved_images.append(r_img)
 
-        resolved_files: list[dict[str, Any]] = []
-        for raw_f in decoded.get("files") or []:
-            lp = clean_ntos_path(str(raw_f.get("explicit_path") or ""), self.nt_data_dir)
-            tp = clean_ntos_path(str(raw_f.get("thumb_hint") or ""), self.nt_data_dir)
-            resolved_files.append(
-                {
-                    "kind": raw_f.get("kind", "file"),
-                    "file_name": raw_f.get("file_name", ""),
-                    "file_size": int(raw_f.get("file_size") or 0),
-                    "md5": raw_f.get("md5", ""),
-                    "local_path": Path(lp).as_posix() if (lp and Path(lp).is_file()) else "",
-                    "thumb_path": Path(tp).as_posix() if (tp and Path(tp).is_file()) else "",
-                }
+        resolved_files: list[dict[str, Any]] = [
+            resolve_qqnt_file_or_video(
+                self.nt_data_dir,
+                raw_f,
+                ts_sec=ts_i,
+                recent_months=self._recent_pic_months,
+                memo=self._media_memo,
             )
+            for raw_f in (decoded.get("files") or [])
+        ]
 
         mentions_out: list[dict[str, str]] = []
         for m in decoded["mentions"]:
@@ -586,6 +634,7 @@ class QQReadonlyStore:
             )
             r_summary = str(reply_raw.get("summary") or "")
 
+        eff_sender_name = self_name if is_self and (not s_name or s_name == self_uin) else s_name
         return {
             "chat_type": chat_type,
             "chat_id": chat_id,
@@ -597,9 +646,10 @@ class QQReadonlyStore:
             "time": datetime.fromtimestamp(ts_i).strftime("%Y-%m-%d %H:%M:%S"),
             "sender_uin": s_uin,
             "sender_uid": s_uid,
-            "sender_name": (self_name if is_self and (not s_name or s_name == self_uin) else s_name),
+            "sender_name": eff_sender_name,
+            **({"sender_current_name": sender_current_name} if (sender_current_name and sender_current_name != eff_sender_name) else {}),
             "is_self": is_self,
-            "text": decoded["text"],
+            "text": msg_text,
             "mentions": mentions_out,
             **({"images": resolved_images} if resolved_images else {}),
             **({"files": resolved_files} if resolved_files else {}),
@@ -638,15 +688,33 @@ class QQReadonlyStore:
         except Exception:
             return False
 
+    def _has_group_40058(self, mconn: Any) -> bool:
+        msig = self._file_wal_sig("nt_msg.db")
+        if self._cached_msg_sig != msig:
+            self._cached_msg_sig = msig
+            self._cached_c2c_map = None
+            self._cached_has_40058 = None
+        if self._cached_has_40058 is None:
+            self._cached_has_40058 = self._table_has_column(mconn, "group_msg_table", "40058")
+        return self._cached_has_40058
+
     def _load_c2c_session_map(
         self,
         mconn: Any,
     ) -> tuple[dict[str, int], dict[str, int], dict[int, tuple[str, str]]]:
+        msig = self._file_wal_sig("nt_msg.db")
+        if self._cached_msg_sig != msig:
+            self._cached_msg_sig = msig
+            self._cached_c2c_map = None
+            self._cached_has_40058 = None
+        if self._cached_c2c_map is not None:
+            return self._cached_c2c_map
         uid_to_sid: dict[str, int] = {}
         uin_to_sid: dict[str, int] = {}
         sid_to_peer: dict[int, tuple[str, str]] = {}
         if not self._table_exists(mconn, "nt_uid_mapping_table"):
-            return uid_to_sid, uin_to_sid, sid_to_peer
+            self._cached_c2c_map = (uid_to_sid, uin_to_sid, sid_to_peer)
+            return self._cached_c2c_map
         try:
             rows = mconn.execute('SELECT "48901", "48902", "1002" FROM nt_uid_mapping_table').fetchall()
         except Exception:
@@ -664,7 +732,8 @@ class QQReadonlyStore:
                 uid_to_sid[uid] = sid
             if uin:
                 uin_to_sid[uin] = sid
-        return uid_to_sid, uin_to_sid, sid_to_peer
+        self._cached_c2c_map = (uid_to_sid, uin_to_sid, sid_to_peer)
+        return self._cached_c2c_map
 
     def _list_all_group_codes(
         self,
@@ -912,7 +981,7 @@ class QQReadonlyStore:
             collected: list[dict[str, Any]] = []
             need = cap + off + 50
             if ctype == "group":
-                has_40058 = self._table_has_column(mconn, "group_msg_table", "40058")
+                has_40058 = self._has_group_40058(mconn)
                 key_param = _int_or_str(ckey)
                 if (start_ts is not None or end_ts is not None) and has_40058:
                     clauses = ['"40027"=?']
@@ -1145,11 +1214,18 @@ class QQReadonlyStore:
                 raise ValueError(f"{chat} is not a group chat")
             if gconn is None:
                 return {"chat_id": gcode, "name": gname, "members": []}
+            tbl = self._group_member_table(gconn)
             rows = gconn.execute(
                 'SELECT "1002", "1000", CAST("20002" AS BLOB), CAST("64003" AS BLOB) '
-                'FROM group_member3_fts WHERE "60001"=? OR "60001"=? LIMIT ?',
-                (int(gcode) if gcode.isdigit() else gcode, str(gcode), cap),
+                f'FROM [{tbl}] WHERE "60001"=? LIMIT ?',
+                (int(gcode) if gcode.isdigit() else gcode, cap),
             ).fetchall()
+            if not rows and gcode.isdigit():
+                rows = gconn.execute(
+                    'SELECT "1002", "1000", CAST("20002" AS BLOB), CAST("64003" AS BLOB) '
+                    f'FROM [{tbl}] WHERE "60001"=? LIMIT ?',
+                    (str(gcode), cap),
+                ).fetchall()
             members = []
             for muin, muid, mnick, mcard in rows:
                 uin = _b2s(muin)
@@ -1236,9 +1312,10 @@ class QQReadonlyStore:
                 gcode = _b2s(col_21) or _b2s(col_27)
                 if not gcode:
                     continue
+                gcards = self._load_group_cards(gconn, group_code=gcode)
                 rows = mconn.execute(
                     f'SELECT {_MSG_COLS} FROM group_msg_table WHERE "40027"=? ORDER BY "40003" DESC LIMIT ?',
-                    (gcode, chat_cap),
+                    (_int_or_str(gcode), chat_cap),
                 ).fetchall()
                 for row in rows:
                     ts_val = int(row[8] or 0)
@@ -1250,7 +1327,7 @@ class QQReadonlyStore:
                         by_uid=by_uid,
                         by_uin=by_uin,
                         group_map=group_map,
-                        group_cards=None,
+                        group_cards=gcards,
                         self_uin=self_uin,
                         self_uid=self_uid,
                         self_name=self_name,
@@ -1325,13 +1402,18 @@ class QQReadonlyStore:
             seen_ids: set[str] = set()
 
             def _collect(row: tuple[Any, ...], ctype: str, require_text_match: bool) -> None:
+                gcards_row = None
+                if ctype == "group":
+                    gcode_row = _b2s(row[5]) or _b2s(row[4]) or _b2s(row[6])
+                    if gcode_row:
+                        gcards_row = self._load_group_cards(gconn, group_code=gcode_row)
                 item = self._row_to_message(
                     row,
                     chat_type=ctype,
                     by_uid=by_uid,
                     by_uin=by_uin,
                     group_map=group_map,
-                    group_cards=None,
+                    group_cards=gcards_row,
                     self_uin=self_uin,
                     self_uid=self_uid,
                     self_name=self_name,
@@ -1344,7 +1426,14 @@ class QQReadonlyStore:
                         item["sender_card"] = card
                 if require_text_match and q:
                     hay = " ".join(
-                        [item["text"], item["chat_name"], item["sender_name"], item["sender_uin"], item["chat_id"]]
+                        [
+                            item["text"],
+                            item["chat_name"],
+                            item["sender_name"],
+                            str(item.get("sender_current_name") or ""),
+                            item["sender_uin"],
+                            item["chat_id"],
+                        ]
                     ).lower()
                     if ql not in hay:
                         return
@@ -1572,8 +1661,8 @@ class QQReadonlyStore:
 
         return group_keys, private_uid_uin, private_chat_ids
 
-    @staticmethod
     def _resolve_sender_filter(
+        self,
         senders: str | list[str] | None,
         by_uid: dict[str, dict[str, str]],
         by_uin: dict[str, dict[str, str]],
@@ -1619,6 +1708,7 @@ class QQReadonlyStore:
 
         member_groups: set[str] = set()
         if gconn is not None:
+            tbl = self._group_member_table(gconn)
             try:
                 if name_tokens:
                     if scoped_groups:
@@ -1626,13 +1716,13 @@ class QQReadonlyStore:
                         params: list[Any] = [_int_or_str(gc) for gc in scoped_groups]
                         rows = gconn.execute(
                             f'SELECT "60001", "1002", "1000", CAST("20002" AS BLOB), CAST("64003" AS BLOB) '
-                            f'FROM group_member3_fts WHERE "60001" IN ({placeholders})',
+                            f'FROM [{tbl}] WHERE "60001" IN ({placeholders})',
                             params,
                         ).fetchall()
                     else:
                         rows = gconn.execute(
                             'SELECT "60001", "1002", "1000", CAST("20002" AS BLOB), CAST("64003" AS BLOB) '
-                            "FROM group_member3_fts"
+                            f"FROM [{tbl}]"
                         ).fetchall()
                     for gcode, muin, muid, mnick, mcard in rows:
                         suin = _b2s(muin)
@@ -1651,15 +1741,21 @@ class QQReadonlyStore:
                                 member_groups.add(gc)
                 else:
                     for suin in list(uins):
-                        for (gc,) in gconn.execute(
-                            'SELECT "60001" FROM group_member3_fts WHERE "1002"=? OR "1002"=?',
-                            (_int_or_str(suin), suin),
-                        ).fetchall():
+                        hit_rows = gconn.execute(
+                            f'SELECT "60001" FROM [{tbl}] WHERE "1002"=?',
+                            (_int_or_str(suin),),
+                        ).fetchall()
+                        if not hit_rows and suin.isdigit():
+                            hit_rows = gconn.execute(
+                                f'SELECT "60001" FROM [{tbl}] WHERE "1002"=?',
+                                (suin,),
+                            ).fetchall()
+                        for (gc,) in hit_rows:
                             if _b2s(gc):
                                 member_groups.add(_b2s(gc))
                     for suid in list(uids):
                         for (gc,) in gconn.execute(
-                            'SELECT "60001" FROM group_member3_fts WHERE "1000"=?',
+                            f'SELECT "60001" FROM [{tbl}] WHERE "1000"=?',
                             (suid,),
                         ).fetchall():
                             if _b2s(gc):
@@ -1739,6 +1835,7 @@ class QQReadonlyStore:
                 str(item.get("text") or ""),
                 str(item.get("chat_name") or ""),
                 str(item.get("sender_name") or ""),
+                str(item.get("sender_current_name") or ""),
                 str(item.get("sender_uin") or ""),
                 str(item.get("chat_id") or ""),
             ]
@@ -1974,7 +2071,7 @@ class QQReadonlyStore:
                 }
 
             # Path 2: Native SQLite indexed / bounded deep-scan fallback (works with zero sidecar index)
-            has_40058 = self._table_has_column(mconn, "group_msg_table", "40058")
+            has_40058 = self._has_group_40058(mconn)
             strategy = "native_indexed" if (ranges or chats_given) else "native_deep_scan"
             dir_sql = "ASC" if order_l == "asc" else "DESC"
 

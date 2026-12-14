@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import html
+import json
 import re
 from typing import Any
 
@@ -9,6 +11,16 @@ _XML_TEXT_RE = re.compile(
     r"<(?:title|summary|des|prompt)[^>]*>([^<]+)</(?:title|summary|des|prompt)>",
     re.IGNORECASE,
 )
+_XML_BRIEF_RE = re.compile(r'\bbrief="([^"]+)"', re.IGNORECASE)
+_XML_SERVICE_RE = re.compile(r'\b(?:serviceID="35"|action="viewMultiMsg")', re.IGNORECASE)
+_GTIP_TAG_RE = re.compile(r'<(qq|nor)\b([^>]*)/?>', re.IGNORECASE)
+_GTIP_ATTR_RE = re.compile(r'(\w+)="([^"]*)"')
+
+_INTERACTIVE_FACE_NAMES: dict[int, str] = {
+    358: "[骰子]",
+    359: "[猜拳]",
+    394: "[大骰子]",
+}
 
 
 def read_varint(buf: bytes, idx: int) -> tuple[int, int]:
@@ -58,8 +70,90 @@ def parse_wire(buf: bytes) -> list[tuple[int, int, Any]]:
     return out
 
 
-def _extract_forward_preview(fields: dict[int, list[tuple[int, Any]]]) -> str:
-    """Extract readable title/summary snippets from a `47901` merged-forward element."""
+def _clean_snippet(s: str, max_len: int = 120) -> str:
+    collapsed = " ".join(html.unescape(s).split()).strip()
+    if len(collapsed) > max_len:
+        return collapsed[: max_len - 1].rstrip() + "…"
+    return collapsed
+
+
+def _extract_xml_card_or_forward(raw_xml: str, *, default_forward: bool = False) -> str:
+    """Decode XML LongMsg (`ctype=16` `48602` or XML `47901`) into `[合并转发: ...]` or `[卡片: ...]`."""
+    brief_m = _XML_BRIEF_RE.search(raw_xml)
+    brief = _clean_snippet(brief_m.group(1), 40) if brief_m else ""
+    is_forward = default_forward or bool(_XML_SERVICE_RE.search(raw_xml)) or ("聊天记录" in brief)
+
+    snippets: list[str] = []
+    for hit in _XML_TEXT_RE.findall(raw_xml):
+        cleaned = _clean_snippet(hit, 120)
+        if cleaned and cleaned not in snippets:
+            snippets.append(cleaned)
+
+    if is_forward:
+        if snippets:
+            return "[合并转发: " + " | ".join(snippets[:6]) + "]"
+        return "[合并转发]"
+
+    if brief and brief not in snippets:
+        snippets.insert(0, brief)
+    if snippets:
+        return "[卡片: " + " | ".join(snippets[:4]) + "]"
+    return brief or "[卡片]"
+
+
+def _extract_ark_json_preview(raw_json: str) -> str | None:
+    """Decode QQNT Ark JSON payload (`ctype=10` `47901`) into `[合并转发: ...]` or `[卡片: ...]`."""
+    try:
+        obj = json.loads(raw_json)
+    except Exception:
+        return None
+    if not isinstance(obj, dict):
+        return None
+
+    app = str(obj.get("app") or "").strip().lower()
+    prompt = _clean_snippet(str(obj.get("prompt") or ""), 60)
+    is_forward = ("multimsg" in app) or ("聊天记录" in prompt)
+
+    snippets: list[str] = []
+
+    def _add(val: Any) -> None:
+        if not isinstance(val, str):
+            return
+        v = _clean_snippet(val, 100)
+        if not v or v.startswith(("http://", "https://", "mqqapi://")):
+            return
+        if v not in snippets:
+            snippets.append(v)
+
+    meta = obj.get("meta")
+    if isinstance(meta, dict):
+        for sec in meta.values():
+            if not isinstance(sec, dict):
+                continue
+            for key in ("title", "subTitle", "subtitle", "desc", "description", "summary", "tag", "source", "name", "content"):
+                _add(sec.get(key))
+            news = sec.get("news")
+            if isinstance(news, list):
+                for item in news[:6]:
+                    if isinstance(item, dict):
+                        _add(item.get("text"))
+
+    if is_forward:
+        if snippets:
+            return "[合并转发: " + " | ".join(snippets[:6]) + "]"
+        return "[合并转发]"
+
+    if prompt and prompt not in snippets:
+        snippets.insert(0, prompt)
+    if snippets:
+        return "[卡片: " + " | ".join(snippets[:4]) + "]"
+    if app:
+        return f"[卡片: {app}]"
+    return "[卡片]"
+
+
+def _extract_forward_or_ark_preview(fields: dict[int, list[tuple[int, Any]]]) -> str:
+    """Extract readable preview from `47901..47999` (Ark JSON card or XML merged-forward)."""
     snippets: list[str] = []
     for k in sorted(fields):
         if k < 47900 or k > 47999:
@@ -70,17 +164,127 @@ def _extract_forward_preview(fields: dict[int, list[tuple[int, Any]]]) -> str:
             raw_s = bytes(sv).decode("utf-8", errors="ignore").strip()
             if not raw_s:
                 continue
-            xml_hits = [m.strip() for m in _XML_TEXT_RE.findall(raw_s) if m.strip()]
-            if xml_hits:
-                for h in xml_hits:
-                    if h not in snippets:
-                        snippets.append(h)
-            elif len(raw_s) <= 200 and all(c.isprintable() or c in "\r\n\t" for c in raw_s):
-                if raw_s not in snippets:
-                    snippets.append(raw_s)
+            if raw_s.startswith("{"):
+                ark_txt = _extract_ark_json_preview(raw_s)
+                if ark_txt:
+                    return ark_txt
+            if "<" in raw_s and _XML_TEXT_RE.search(raw_s):
+                return _extract_xml_card_or_forward(raw_s, default_forward=True)
+            if len(raw_s) <= 200 and all(c.isprintable() or c in "\r\n\t" for c in raw_s):
+                cleaned = _clean_snippet(raw_s, 120)
+                if cleaned and cleaned not in snippets:
+                    snippets.append(cleaned)
     if snippets:
         return "[合并转发: " + " | ".join(snippets[:6]) + "]"
     return "[合并转发]"
+
+
+def _extract_grey_tip_nudge(fields: dict[int, list[tuple[int, Any]]]) -> tuple[str, list[str]]:
+    """Decode `ctype=8` grey-tip / nudge notifications (`48271` JSON or `48214` `<gtip>` XML).
+
+    Embeds `{{uid:u_xxx}}` placeholders when a `qq` actor node carries a `uid` without a display `nm`,
+    allowing `QQReadonlyStore._row_to_message` to substitute known member names or cards.
+    """
+    uids: list[str] = []
+
+    # Prefer structured JSON in 48271
+    for swt, sv in fields.get(48271, ()):
+        if swt != 2:
+            continue
+        raw_j = bytes(sv).decode("utf-8", errors="ignore").strip()
+        if not raw_j.startswith("{"):
+            continue
+        try:
+            obj = json.loads(raw_j)
+        except Exception:
+            continue
+        items = obj.get("items") if isinstance(obj, dict) else None
+        if not isinstance(items, list):
+            continue
+        segs: list[str] = []
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            itype = str(it.get("type") or "")
+            if itype == "qq":
+                nm = str(it.get("nm") or "").strip()
+                uid = str(it.get("uid") or it.get("uin") or "").strip()
+                if nm:
+                    segs.append(nm)
+                elif uid:
+                    if uid not in uids:
+                        uids.append(uid)
+                    segs.append(f"{{{{uid:{uid}}}}}")
+            elif itype in ("nor", "url"):
+                txt = str(it.get("txt") or "").strip()
+                if txt:
+                    segs.append(txt)
+        joined = " ".join(segs).strip()
+        if joined:
+            return f"[提示: {joined}]", uids
+
+    # Fallback to <gtip> XML in 48214
+    for swt, sv in fields.get(48214, ()):
+        if swt != 2:
+            continue
+        raw_x = bytes(sv).decode("utf-8", errors="ignore").strip()
+        if "<gtip" not in raw_x.lower():
+            continue
+        segs_x: list[str] = []
+        for tag_name, attr_blob in _GTIP_TAG_RE.findall(raw_x):
+            attrs = {k.lower(): html.unescape(v).strip() for k, v in _GTIP_ATTR_RE.findall(attr_blob)}
+            tl = tag_name.lower()
+            if tl == "qq":
+                nm = attrs.get("nm", "")
+                uid = attrs.get("uin", "") or attrs.get("uid", "")
+                if nm:
+                    segs_x.append(nm)
+                elif uid:
+                    if uid not in uids:
+                        uids.append(uid)
+                    segs_x.append(f"{{{{uid:{uid}}}}}")
+            elif tl == "nor":
+                txt = attrs.get("txt", "")
+                if txt:
+                    segs_x.append(txt)
+        joined_x = " ".join(segs_x).strip()
+        if joined_x:
+            return f"[提示: {joined_x}]", uids
+
+    return "", uids
+
+
+def _extract_red_packet(fields: dict[int, list[tuple[int, Any]]]) -> str:
+    """Extract red-packet title/greeting from `ctype=9` (`48403` nested protobuf or `48402`)."""
+    for swt, sv in fields.get(48403, ()):
+        if swt != 2:
+            continue
+        raw_b = bytes(sv)
+        try:
+            sub = parse_wire(raw_b)
+        except Exception:
+            sub = []
+        exact_tag = ""
+        first_greeting = ""
+        for _sfn, swt2, sv2 in sub:
+            if swt2 != 2:
+                continue
+            try:
+                s = bytes(sv2).decode("utf-8").strip()
+            except UnicodeDecodeError:
+                continue
+            if not s or len(s) > 80 or not all(c.isprintable() for c in s):
+                continue
+            if s.startswith("[QQ红包]"):
+                exact_tag = s
+                break
+            if not first_greeting and s != "QQ红包" and not s.startswith(("red?", "{")):
+                first_greeting = s
+        if exact_tag:
+            return exact_tag
+        if first_greeting:
+            return f"[QQ红包]{first_greeting}"
+    return "[QQ红包]"
 
 
 def decode_40800(blob: bytes | None) -> dict[str, Any]:
@@ -100,6 +304,7 @@ def decode_40800(blob: bytes | None) -> dict[str, Any]:
     ctypes_seen: list[int] = []
     images: list[dict[str, Any]] = []
     files: list[dict[str, Any]] = []
+    grey_tip_uids: list[str] = []
 
     for fn, wt, val in top:
         if fn != 40800 or wt != 2:
@@ -206,6 +411,7 @@ def decode_40800(blob: bytes | None) -> dict[str, Any]:
             parts.append(f"[语音:{ptt_txt}]" if ptt_txt else "[语音]")
         elif ctype == 6:
             face_text = _first_str(47602)
+            face_id = _first_int(47601)
             md5_raw = _first_bytes(45406)
             md5_hex = md5_raw.hex() if len(md5_raw) == 16 else ""
             fname = _first_str(45402)
@@ -226,7 +432,7 @@ def decode_40800(blob: bytes | None) -> dict[str, Any]:
                 )
                 parts.append(f"[表情图#{idx_img}:{face_text or fname}]")
             else:
-                parts.append(face_text if face_text else "[表情]")
+                parts.append(face_text or _INTERACTIVE_FACE_NAMES.get(face_id, "[表情]"))
         elif ctype == 7:
             q_uid = _first_str(40020)
             q_name = _first_str(47421)
@@ -246,10 +452,22 @@ def decode_40800(blob: bytes | None) -> dict[str, Any]:
                             pass
             if q_uid or q_uin or q_name or q_summary:
                 reply_info = {"uid": q_uid, "uin": q_uin, "name": q_name, "summary": q_summary}
-        elif ctype == 8 or 48153 in fields:
+        elif ctype == 8 and (48271 in fields or 48214 in fields):
+            gtip_txt, gtip_uids = _extract_grey_tip_nudge(fields)
+            for u in gtip_uids:
+                if u not in grey_tip_uids:
+                    grey_tip_uids.append(u)
+            if gtip_txt:
+                parts.append(gtip_txt)
+        elif 48153 in fields or 48151 in fields or ctype in (8, 21):
             parts.append(_first_str(48153) or "[通话]")
-        elif 47901 in fields:
-            parts.append(_extract_forward_preview(fields))
+        elif ctype == 9 or 48403 in fields:
+            parts.append(_extract_red_packet(fields))
+        elif ctype == 16 or 48602 in fields:
+            raw_xml = _first_str(48602)
+            parts.append(_extract_xml_card_or_forward(raw_xml) if raw_xml else "[合并转发]")
+        elif ctype == 10 or 47901 in fields:
+            parts.append(_extract_forward_or_ark_preview(fields))
         elif 45851 in fields:
             parts.append("[位置]")
         elif 80900 in fields:
@@ -264,7 +482,7 @@ def decode_40800(blob: bytes | None) -> dict[str, Any]:
     text = "".join(parts).strip()
     if not text and reply_info:
         text = "[回复]"
-    return {
+    out: dict[str, Any] = {
         "text": text,
         "mentions": mentions,
         "reply": reply_info,
@@ -272,3 +490,6 @@ def decode_40800(blob: bytes | None) -> dict[str, Any]:
         "images": images,
         "files": files,
     }
+    if grey_tip_uids:
+        out["grey_tip_uids"] = grey_tip_uids
+    return out

@@ -521,7 +521,7 @@ class SenderIndex:
                 sref = self._get_sender_ref(conn, sender_cache, suin, suid)
                 msg_batch.append((chat_ref, int(msg_id), ts_i, sref))
 
-                for raw_name, scope_cid in ((_b2s(b90), ""), (_b2s(b93), gcode)):
+                for raw_name, scope_cid in ((_b2s(b90), gcode), (_b2s(b93), "")):
                     if raw_name:
                         norm = raw_name.lower()
                         ak = (sref, norm, scope_cid)
