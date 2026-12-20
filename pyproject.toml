@@ -7,7 +7,7 @@ name = "qq-readonly-mcp"
 version = "0.2.0"
 description = "Zero-copy, strictly read-only Windows QQNT 9.9.x local database reader, JSON/TXT exporter, and stdio MCP server."
 readme = "README.md"
-license = { text = "MIT" }
+license = { file = "LICENSE" }
 requires-python = ">=3.10"
 dependencies = [
     "apsw>=3.45.0",
