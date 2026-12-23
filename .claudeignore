@@ -1,0 +1,4 @@
+# Deny Claude / Claude Code access across repository files.
+*
+!CLAUDE.md
+!LICENSE

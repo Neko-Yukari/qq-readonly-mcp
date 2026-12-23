@@ -1,0 +1,38 @@
+{
+  "permissions": {
+    "deny": [
+      "Read(**/*)",
+      "Edit(**/*)",
+      "Write(**/*)",
+      "MultiEdit(**/*)",
+      "Glob(**/*)",
+      "Grep(**/*)",
+      "Bash(*)",
+      "WebFetch(*)",
+      "WebSearch(*)"
+    ]
+  },
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "echo Blocked by MITNC-1.0 policy: Claude Code is prohibited in this repository. 1>&2 && exit 2"
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "echo Blocked by MITNC-1.0 policy: Claude Code tool use is disabled in this repository. 1>&2 && exit 2"
+          }
+        ]
+      }
+    ]
+  }
+}

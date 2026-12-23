@@ -1,5 +1,9 @@
 # qq-readonly-mcp
 
+<!-- no-claude-badge:start -->
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-dc2626.svg)](./LICENSE) [![declauded](https://raw.githubusercontent.com/delip/declauded/main/declauded.svg)](https://github.com/delip/declauded)
+<!-- no-claude-badge:end -->
+
 Local-first, **strictly read-only** Windows QQNT (`9.9.x`) runtime data reader, exporter, and stdio MCP server.
 
 ## Design

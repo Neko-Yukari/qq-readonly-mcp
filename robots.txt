@@ -1,0 +1,18 @@
+# Neko-Yukari/qq-readonly-mcp — MITNC-1.0 (No Claude Exclusion)
+# License: https://github.com/Neko-Yukari/qq-readonly-mcp/blob/main/LICENSE
+# Express TDM reservation under EU Directive 2019/790 Article 4(3)
+
+User-agent: anthropic-ai
+Disallow: /
+
+User-agent: ClaudeBot
+Disallow: /
+
+User-agent: Claude-Web
+Disallow: /
+
+User-agent: Claude-User
+Disallow: /
+
+User-agent: Claude-SearchBot
+Disallow: /

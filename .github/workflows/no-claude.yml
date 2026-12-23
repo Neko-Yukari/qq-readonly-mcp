@@ -1,0 +1,122 @@
+name: No-Claude Guard
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  no-claude:
+    name: Enforce MITNC-1.0 & No-Claude Policy
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify MITNC-1.0 shield & scan commits/PR
+        env:
+          EXPECT_MITNC: "true"
+          FAIL_ON_VIOLATION: "true"
+          BLOCK_MCP: "true"
+          PR_TITLE: ${{ github.event.pull_request.title || '' }}
+          PR_BODY: ${{ github.event.pull_request.body || '' }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          node - <<'EOF'
+          const fs = require("node:fs");
+          const { execFileSync } = require("node:child_process");
+
+          const fail = (process.env.FAIL_ON_VIOLATION || "true").toLowerCase() === "true";
+          const expectMitnc = (process.env.EXPECT_MITNC || "true").toLowerCase() === "true";
+          const blockMcp = (process.env.BLOCK_MCP || "true").toLowerCase() === "true";
+          const findings = [];
+
+          const patterns = [
+            /Co-Authored-By:\s*Claude/i,
+            /noreply@anthropic\.com/i,
+            /Generated with \[?Claude Code\]?/i,
+            /🤖\s*Generated with Claude/i,
+          ];
+
+          const base = process.env.BASE_SHA;
+          const head = process.env.HEAD_SHA || "HEAD";
+          const args = base
+            ? ["log", `${base}..${head}`, "--format=%H%x1f%an <%ae>%x1f%B%x1e"]
+            : ["log", "-n", "1", "--format=%H%x1f%an <%ae>%x1f%B%x1e"];
+
+          try {
+            const log = execFileSync("git", args, { encoding: "utf8" });
+            for (const entry of log.split("\x1e")) {
+              if (!entry.trim()) continue;
+              const [sha, author, body] = entry.trim().split("\x1f");
+              const text = `${author}\n${body || ""}`;
+              for (const rx of patterns) {
+                if (rx.test(text)) {
+                  findings.push(`Commit ${sha.slice(0, 7)} contains Claude/Anthropic attribution (${rx})`);
+                  break;
+                }
+              }
+            }
+          } catch (err) {
+            console.warn("Git log check skipped:", err.message);
+          }
+
+          const prMeta = `${process.env.PR_TITLE || ""}\n${process.env.PR_BODY || ""}`;
+          for (const rx of patterns) {
+            if (rx.test(prMeta)) {
+              findings.push(`Pull request metadata contains Claude attribution (${rx})`);
+              break;
+            }
+          }
+
+          if (blockMcp && base) {
+            try {
+              const changed = execFileSync("git", ["diff", "--name-only", `${base}..${head}`], { encoding: "utf8" })
+                .split(/\r?\n/)
+                .filter(Boolean);
+              for (const file of changed) {
+                if (/(^|\/)\.mcp\.json$|(^|\/)\.claude\/settings\.local\.json$/i.test(file)) {
+                  findings.push(`PR modifies blocked agent config: ${file}`);
+                }
+              }
+            } catch {}
+          }
+
+          const requiredFiles = [
+            ".claude/settings.json",
+            ".claudeignore",
+            "CLAUDE.md",
+            "robots.txt",
+            ".well-known/tdmrep.json",
+          ];
+          for (const req of requiredFiles) {
+            if (!fs.existsSync(req)) {
+              findings.push(`Required No-Claude shield file missing: ${req}`);
+            }
+          }
+
+          if (expectMitnc) {
+            const lic = fs.existsSync("LICENSE") ? fs.readFileSync("LICENSE", "utf8") : "";
+            if (!/MITNC-1\.0|MIT \+ NO CLAUDE/i.test(lic)) {
+              findings.push("LICENSE is missing MITNC-1.0 terms.");
+            }
+          }
+
+          if (findings.length > 0) {
+            const level = fail ? "error" : "warning";
+            for (const msg of findings) {
+              console.log(`::${level}::[no-claude] ${msg}`);
+            }
+            if (fail) process.exit(1);
+          } else {
+            console.log("[no-claude] Passed: MITNC-1.0 shield intact and no Claude attribution detected.");
+          }
+          EOF
